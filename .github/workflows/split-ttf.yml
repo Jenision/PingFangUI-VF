@@ -1,7 +1,16 @@
-name: Split TTC and Release TTF
+name: Build PingFangUI SC (VF + Static)
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream release tag"
+        required: true
+        default: "21.4d1e1"
+      ttc_filename:
+        description: "Upstream TTC asset filename"
+        required: true
+        default: "PingFangUI.tahoe.26.4.1.wght.wdth.ttc"
 
 permissions:
   contents: write
@@ -9,30 +18,145 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      UPSTREAM_REPO: ACT-02/PingFangUI-VF
+      RELEASE_TAG: ${{ inputs.tag }}
+      TTC_FILE: ${{ inputs.ttc_filename }}
+
     steps:
       - name: Download PingFangUI-VF TTC
         run: |
-          curl -fLO https://github.com/ACT-02/PingFangUI-VF/releases/download/21.4d1e1/PingFangUI.tahoe.26.4.1.wght.wdth.ttc
+          curl -fL --retry 3 -o "$TTC_FILE" \
+            "https://github.com/${UPSTREAM_REPO}/releases/download/${RELEASE_TAG}/${TTC_FILE}"
 
-      - name: Split TTC into standalone variable TTFs
+      - name: Extract SC VF and instantiate static weights
         run: |
-          pip install fonttools
-          mkdir -p out
-          python3 - <<'EOF'
-          from fontTools.ttLib import TTCollection
-          ttc = TTCollection("PingFangUI.tahoe.26.4.1.wght.wdth.ttc")
-          for i, font in enumerate(ttc.fonts):
-              ps = font["name"].getDebugName(6) or f"font_{i}"
-              out = f"out/{ps}.ttf"
-              font.save(out)
-              print("Saved:", out)
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet fonttools
+          mkdir -p out/static out/release
+
+          .venv/bin/python - <<'EOF'
+          import os
+          import re
+          import zipfile
+          from fontTools.ttLib import TTCollection, TTFont
+          from fontTools.varLib.instancer import instantiateVariableFont
+
+          ttc_path = os.environ["TTC_FILE"]
+          ttc = TTCollection(
+              ttc_path,
+              lazy=True,
+              recalcBBoxes=False,
+              recalcTimestamp=False,
+          )
+
+          # 1. Locate the SC (Simplified Chinese) subfont
+          sc_fonts = []
+          for font in ttc.fonts:
+              name_table = font["name"]
+              ps_name = name_table.getDebugName(6) or ""
+              var_prefix = name_table.getDebugName(25) or ""
+              if "PingFangUISC" in ps_name or "PingFangUISC" in var_prefix:
+                  sc_fonts.append(font)
+
+          if len(sc_fonts) != 1:
+              found = [f["name"].getDebugName(6) for f in ttc.fonts]
+              raise RuntimeError(f"Expected 1 SC font, found {len(sc_fonts)}. All fonts: {found}")
+
+          sc_vf_path = "out/release/PingFangUISC-VF.ttf"
+          sc_fonts[0].save(sc_vf_path)
+          print(f"Saved VF: {sc_vf_path} ({os.path.getsize(sc_vf_path):,} bytes)")
+
+          # 2. Inspect fvar named instances at default width (wdth=100)
+          vf_meta = TTFont(sc_vf_path, lazy=True)
+          fvar = vf_meta["fvar"]
+          name_table = vf_meta["name"]
+
+          wdth_axes = [a for a in fvar.axes if a.axisTag == "wdth"]
+          default_wdth = wdth_axes[0].defaultValue if wdth_axes else None
+
+          instances = []
+          seen_coords = set()
+          for inst in fvar.instances:
+              coords = dict(inst.coordinates)
+              if default_wdth is not None:
+                  if abs(coords.get("wdth", default_wdth) - default_wdth) > 1e-6:
+                      continue
+              coord_key = tuple(sorted((k, round(v, 4)) for k, v in coords.items()))
+              if coord_key in seen_coords:
+                  continue
+              seen_coords.add(coord_key)
+
+              subfamily = name_table.getDebugName(inst.subfamilyNameID) or f"Weight{int(coords.get('wght', 400))}"
+              instances.append((coords.get("wght", 400), subfamily, coords))
+
+          vf_meta.close()
+          instances.sort(key=lambda item: item[0])
+
+          if not instances:
+              raise RuntimeError("No default-width named instances found in fvar table.")
+
+          # 3. Instantiate each weight as a standalone static TTF
+          static_files = []
+          for wght, subfamily, coords in instances:
+              clean_subfamily = re.sub(r"[^A-Za-z0-9._-]+", "", subfamily) or f"W{int(wght)}"
+              static_filename = f"PingFangUISC-{clean_subfamily}.ttf"
+              static_path = os.path.join("out/static", static_filename)
+
+              font = TTFont(sc_vf_path, recalcTimestamp=False)
+              try:
+                  instantiateVariableFont(font, coords, inplace=True, updateFontNames=True)
+              except Exception as exc:
+                  print(f"Warning: updateFontNames=True failed for {subfamily} ({exc}); retrying without STAT name update.")
+                  font.close()
+                  font = TTFont(sc_vf_path, recalcTimestamp=False)
+                  instantiateVariableFont(font, coords, inplace=True, updateFontNames=False)
+                  # Fallback: update PostScript Name (ID 6) and Subfamily (ID 2/17)
+                  nt = font["name"]
+                  for rec in nt.names:
+                      if rec.nameID in (2, 17):
+                          nt.setName(subfamily, rec.nameID, rec.platformID, rec.platEncID, rec.langID)
+                      elif rec.nameID == 6:
+                          nt.setName(f"PingFangUISC-{clean_subfamily}", rec.nameID, rec.platformID, rec.platEncID, rec.langID)
+
+              font.save(static_path)
+              font.close()
+              static_files.append((static_filename, wght, subfamily))
+              print(f"Saved Static: {static_path} (wght={wght}, {os.path.getsize(static_path):,} bytes)")
+
+          # 4. Pack all static TTFs into a single zip
+          zip_path = "out/release/PingFangUISC-Static.zip"
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for fname, _, _ in static_files:
+                  zf.write(os.path.join("out/static", fname), arcname=fname)
+          print(f"Packed ZIP: {zip_path} ({os.path.getsize(zip_path):,} bytes)")
+
+          notes_lines = [
+              f"Unpacked and instantiated from `{ttc_path}` (source: https://github.com/{os.environ['UPSTREAM_REPO']}/releases/tag/{os.environ['RELEASE_TAG']}).",
+              "",
+              "### Included Assets",
+              "- `PingFangUISC-VF.ttf`: Standalone Simplified Chinese (SC) variable font (lossless extraction from TTC).",
+              "- `PingFangUISC-Static.zip`: Static TTF weights instantiated at standard width" + (f" (`wdth={default_wdth:g}`):" if default_wdth is not None else ":"),
+              "",
+          ]
+          for fname, wght, subfamily in static_files:
+              wdth_part = f", `wdth={default_wdth:g}`" if default_wdth is not None else ""
+              notes_lines.append(f"  - `{fname}` (`wght={wght:g}`{wdth_part})")
+
+          with open("out/release_notes.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(notes_lines) + "\n")
           EOF
 
-      - name: Create Release with all 5 TTFs
+      - name: Recreate Release with SC VF and Static ZIP
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create 21.4d1e1 out/*.ttf \
+          if gh release view "$RELEASE_TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release delete "$RELEASE_TAG" --yes --cleanup-tag -R "${{ github.repository }}"
+          fi
+
+          gh release create "$RELEASE_TAG" out/release/PingFangUISC-VF.ttf out/release/PingFangUISC-Static.zip \
             -R "${{ github.repository }}" \
-            --title "PingFangUI-VF 21.4d1e1 (Split TTF)" \
-            --notes "Unpacked from PingFangUI.tahoe.26.4.1.wght.wdth.ttc into standalone variable TTF files (SC, TC, HK, MO, JA)."
+            --target "${{ github.sha }}" \
+            --title "PingFangUI-VF ${RELEASE_TAG} (SC VF & Static)" \
+            --notes-file out/release_notes.md
